@@ -1,3 +1,10 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/forward-labs.svg">
+    <img src="docs/brand/forward-labs-light.svg" alt="Forward Labs" width="260">
+  </picture>
+</p>
+
 # forward-1keyes
 
 Turns ThousandEyes tests into Forward Networks intent checks.
