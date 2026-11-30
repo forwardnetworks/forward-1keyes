@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -106,6 +107,9 @@ func (t *transport) allow(req *http.Request) error {
 
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err := t.allow(req); err != nil {
+		if req.Body != nil {
+			req.Body.Close()
+		}
 		return nil, err
 	}
 	logging := t.opts.Debug && t.opts.Log != nil
@@ -124,9 +128,29 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	var reqBody []byte
 	if logging && t.opts.Bodies && req.Body != nil {
-		reqBody, _ = io.ReadAll(req.Body)
+		var err error
+		reqBody, err = io.ReadAll(req.Body)
 		req.Body.Close()
+		if err != nil {
+			fmt.Fprintln(t.opts.Log, "  request body: not logged (incomplete read)")
+			return nil, err
+		}
 		req.Body = io.NopCloser(bytes.NewReader(reqBody))
+	}
+	var secrets []string
+	if logging {
+		secrets = slices.Clone(t.opts.Secrets)
+		for key, values := range req.Header {
+			if !strings.EqualFold(key, "Authorization") {
+				continue
+			}
+			for _, auth := range values {
+				secrets = append(secrets, auth)
+				if fields := strings.Fields(auth); len(fields) == 2 {
+					secrets = append(secrets, fields[1])
+				}
+			}
+		}
 	}
 	start := t.opts.Now()
 	resp, err := t.opts.Base.RoundTrip(req)
@@ -138,30 +162,40 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err == nil {
 		status = fmt.Sprint(resp.StatusCode)
 	}
-	fmt.Fprintf(t.opts.Log, "%s %s %s %s\n", req.Method, req.URL.Path, status, took)
+	fmt.Fprintf(t.opts.Log, "%s %s %s %s\n", req.Method, ports.Redact(req.URL.Path, secrets), status, took)
 	if t.opts.Bodies {
-		t.logBody("request body", reqBody)
+		t.logBody("request body", reqBody, secrets)
 		switch {
 		case strings.HasSuffix(req.URL.Path, "/path-vis"):
 			// Nothing from these results is printed but parsed IP addresses.
 			fmt.Fprintln(t.opts.Log, "  response body: not logged for path visualization")
 		case err == nil && resp.Body != nil:
-			body, _ := io.ReadAll(resp.Body)
+			body, readErr := io.ReadAll(resp.Body)
 			resp.Body.Close()
-			resp.Body = io.NopCloser(bytes.NewReader(body))
-			t.logBody("response body", body)
+			var replay io.Reader = bytes.NewReader(body)
+			if readErr != nil {
+				replay = io.MultiReader(replay, bodyReadError{readErr})
+				fmt.Fprintln(t.opts.Log, "  response body: not logged (incomplete read)")
+			} else {
+				t.logBody("response body", body, secrets)
+			}
+			resp.Body = io.NopCloser(replay)
 		}
 	}
 	return resp, err
 }
 
-func (t *transport) logBody(label string, body []byte) {
+type bodyReadError struct{ err error }
+
+func (e bodyReadError) Read([]byte) (int, error) { return 0, e.err }
+
+func (t *transport) logBody(label string, body []byte, secrets []string) {
 	if len(body) == 0 {
 		return
 	}
 	// Redact the whole body before cutting it: a cut first would leave part of
 	// a secret that straddles it, which no longer matches anything to remove.
-	text := ports.Redact(string(body), t.opts.Secrets)
+	text := ports.Redact(string(body), secrets)
 	if len(text) > maxLoggedBody {
 		text = text[:maxLoggedBody]
 	}

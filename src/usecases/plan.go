@@ -138,6 +138,17 @@ func buildPlan(ctx context.Context, deps PlanDeps, p PlanParams) (domain.PlanBod
 				rows = append(rows, notImportableRow(t.Name, "agent-to-agent", why, t.ID))
 				continue
 			}
+			for _, f := range fs {
+				destID := t.Target
+				if f.Direction == "from-target" {
+					destID = f.AgentID
+				}
+				for _, a := range reachable[destID].Addresses {
+					if !slices.ContainsFunc(f.DestPrefixes, func(p netip.Prefix) bool { return p.Contains(a) }) && domain.Locate(inv, []netip.Addr{a}).Status == domain.Unmapped {
+						outside[t.ID] = append(outside[t.ID], a.String())
+					}
+				}
+			}
 			flows = append(flows, fs...)
 			if len(fs) > 0 {
 				targets[t.Target] = true
@@ -150,17 +161,17 @@ func buildPlan(ctx context.Context, deps PlanDeps, p PlanParams) (domain.PlanBod
 			continue
 		}
 		for _, c := range res.Candidates {
+			for _, addr := range c.DestAddrs {
+				if domain.Locate(inv, []netip.Addr{addr}).Status == domain.Unmapped {
+					outside[t.ID] = append(outside[t.ID], addr.String())
+				}
+			}
 			f, why := locateFlow(inv, reachable, emptied, t, c)
 			if why != "" {
 				rows = append(rows, notImportableRow(t.Name, "not located", why, t.ID))
 				continue
 			}
 			flows = append(flows, f)
-			for _, addr := range c.DestAddrs {
-				if domain.Locate(inv, []netip.Addr{addr}).Status == domain.Unmapped {
-					outside[t.ID] = append(outside[t.ID], addr.String())
-				}
-			}
 		}
 	}
 
@@ -587,12 +598,11 @@ func linkReplacements(rows []domain.Row, held map[string]domain.ObservedRecord) 
 // destination addresses are outside the modelled network and have no check.
 func noteOutside(rows []domain.Row, outside map[string][]string) {
 	for i := range rows {
-		if rows[i].Outcome != domain.OutcomeCreate && rows[i].Outcome != domain.OutcomeUpdate && rows[i].Outcome != domain.OutcomeUnchanged {
-			continue
-		}
 		var addrs []string
-		for _, id := range rows[i].TestIDs {
-			addrs = append(addrs, outside[id]...)
+		for _, ids := range [][]string{rows[i].TestIDs, rows[i].UnimportableTestIDs} {
+			for _, id := range ids {
+				addrs = append(addrs, outside[id]...)
+			}
 		}
 		slices.Sort(addrs)
 		for _, a := range slices.Compact(addrs) {
