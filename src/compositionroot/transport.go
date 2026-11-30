@@ -159,8 +159,11 @@ func (t *transport) logBody(label string, body []byte) {
 	if len(body) == 0 {
 		return
 	}
-	if len(body) > maxLoggedBody {
-		body = body[:maxLoggedBody]
+	// Redact the whole body before cutting it: a cut first would leave part of
+	// a secret that straddles it, which no longer matches anything to remove.
+	text := ports.Redact(string(body), t.opts.Secrets)
+	if len(text) > maxLoggedBody {
+		text = text[:maxLoggedBody]
 	}
-	fmt.Fprintf(t.opts.Log, "  %s: %s\n", label, ports.Redact(string(body), t.opts.Secrets))
+	fmt.Fprintf(t.opts.Log, "  %s: %s\n", label, text)
 }

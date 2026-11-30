@@ -123,6 +123,9 @@ func buildPlan(ctx context.Context, deps PlanDeps, p PlanParams) (domain.PlanBod
 
 	var rows []domain.Row
 	var flows []domain.Flow
+	// outside holds, per test, the destination addresses that no connected
+	// subnet contains and that therefore got no check although others did.
+	outside := map[string][]string{}
 	targets := map[string]bool{}
 	for _, t := range selected {
 		if !t.Enabled {
@@ -153,6 +156,11 @@ func buildPlan(ctx context.Context, deps PlanDeps, p PlanParams) (domain.PlanBod
 				continue
 			}
 			flows = append(flows, f)
+			for _, addr := range c.DestAddrs {
+				if domain.Locate(inv, []netip.Addr{addr}).Status == domain.Unmapped {
+					outside[t.ID] = append(outside[t.ID], addr.String())
+				}
+			}
 		}
 	}
 
@@ -164,11 +172,11 @@ func buildPlan(ctx context.Context, deps PlanDeps, p PlanParams) (domain.PlanBod
 	for _, pc := range domain.BuildPlannedChecks(flows) {
 		spec, err := domain.BuildCheck(pc, group.AID, nameLimit)
 		if err != nil {
-			var behindIt []string
+			// every test behind the flow is reported by its own name
+			reason := buildFailure(err, internetReason(ctx, deps.Forward, networkID))
 			for _, ct := range pc.Contributors {
-				behindIt = append(behindIt, ct.TestID)
+				rows = append(rows, notImportableRow(ct.TestName, "cannot build the check", reason, ct.TestID))
 			}
-			rows = append(rows, notImportableRow(pc.Contributors[0].TestName, "cannot build the check", buildFailure(err, internetReason(ctx, deps.Forward, networkID)), behindIt...))
 			continue
 		}
 		specs[pc.SourceKey] = spec
@@ -206,6 +214,7 @@ func buildPlan(ctx context.Context, deps PlanDeps, p PlanParams) (domain.PlanBod
 	}
 
 	linkReplacements(rows, byID)
+	noteOutside(rows, outside)
 	domain.WarnRows(rows, notOnline)
 
 	setting := p.ResolverSetting
@@ -570,6 +579,24 @@ func linkReplacements(rows []domain.Row, held map[string]domain.ObservedRecord) 
 		for _, j := range creates[held[r.CheckID].DefinitionHash] {
 			rows[j].Notes = append(rows[j].Notes, fmt.Sprintf("replaces stale %s (dedup key changed)", r.CheckID))
 			rows[i].Notes = append(rows[i].Notes, fmt.Sprintf("superseded by %s", rows[j].SourceKey))
+		}
+	}
+}
+
+// noteOutside says, on each row that carries a test, which of that test's
+// destination addresses are outside the modelled network and have no check.
+func noteOutside(rows []domain.Row, outside map[string][]string) {
+	for i := range rows {
+		if rows[i].Outcome != domain.OutcomeCreate && rows[i].Outcome != domain.OutcomeUpdate && rows[i].Outcome != domain.OutcomeUnchanged {
+			continue
+		}
+		var addrs []string
+		for _, id := range rows[i].TestIDs {
+			addrs = append(addrs, outside[id]...)
+		}
+		slices.Sort(addrs)
+		for _, a := range slices.Compact(addrs) {
+			rows[i].Notes = append(rows[i].Notes, fmt.Sprintf("destination address %s is outside the modelled network and has no check", a))
 		}
 	}
 }
