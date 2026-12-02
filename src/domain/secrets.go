@@ -43,6 +43,93 @@ func authorizationFieldPattern() *regexp.Regexp {
 
 type secretSpan struct{ start, end int }
 
+// literalEnd is where the number, true, false or null at s[i] ends. Like a JSON
+// decoder it stops at the first byte that cannot continue the literal and does
+// not look at it (12x ends after 12, 0123 after 0); -1 when it is not one.
+func literalEnd(s string, i int) int {
+	for _, word := range []string{"true", "false", "null"} {
+		if strings.HasPrefix(s[i:], word) {
+			return i + len(word)
+		}
+	}
+	digits := func(i int) int {
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		return i
+	}
+	if i < len(s) && s[i] == '-' {
+		i++
+	}
+	if i >= len(s) || s[i] < '0' || s[i] > '9' {
+		return -1
+	}
+	if s[i] == '0' {
+		i++
+	} else {
+		i = digits(i)
+	}
+	if i < len(s) && s[i] == '.' {
+		if j := digits(i + 1); j > i+1 {
+			i = j
+		} else {
+			return -1
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		j := i + 1
+		if j < len(s) && (s[j] == '+' || s[j] == '-') {
+			j++
+		}
+		if k := digits(j); k > j {
+			i = k
+		} else {
+			return -1
+		}
+	}
+	return i
+}
+
+// jsonValueEnd is where the JSON value that starts at s[start] ends, found by
+// matching quotes and brackets, not by parsing it: -1 when nothing closes it or
+// there is no value there (the caller then fails closed). A
+// decoder per value costs far more memory than the value is long.
+func jsonValueEnd(s string, start int) int {
+	if start >= len(s) {
+		return -1
+	}
+	depth := 0
+	for i := start; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '"':
+			for i++; i < len(s) && s[i] != '"'; i++ {
+				if s[i] == '\\' {
+					i++
+				}
+			}
+			if i >= len(s) {
+				return -1
+			}
+			if depth == 0 {
+				return i + 1
+			}
+		case c == '{' || c == '[':
+			depth++
+		case c == '}' || c == ']':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+			if depth < 0 {
+				return -1
+			}
+		case depth == 0:
+			return literalEnd(s, i)
+		}
+	}
+	return -1
+}
+
 // Redact collects spans against the original text so overlapping matches
 // cannot hide each other. Authorization fields may contain any JSON value.
 func Redact(s string, secrets []string) string {
@@ -61,14 +148,23 @@ func Redact(s string, secrets []string) string {
 		start := pos + m[1]
 		pos = start
 		if !broken {
-			var raw json.RawMessage
-			dec := json.NewDecoder(strings.NewReader(s[start:]))
-			if dec.Decode(&raw) == nil {
-				end := start + int(dec.InputOffset())
+			if end := jsonValueEnd(s, start); end > start && json.Valid([]byte(s[start:end])) {
 				pos = end
 				if s[start] == '"' {
 					start++
 					end--
+				} else if c := s[start]; c != '{' && c != '[' && end < len(s) && !strings.ContainsRune(",}] \t\r\n", rune(s[end])) {
+					// A literal with text glued to it (12tok3n): the text is part of
+					// what the log must not show. Redact to the end of the line; the
+					// scan goes on after the literal, so a later field is still found.
+					if lineEnd < end {
+						lineEnd = len(s)
+						if offset := strings.IndexAny(s[end:], "\r\n"); offset >= 0 {
+							lineEnd = end + offset
+						}
+					}
+					spans = append(spans, secretSpan{start, lineEnd})
+					continue
 				}
 				spans = append(spans, secretSpan{start, end})
 				continue

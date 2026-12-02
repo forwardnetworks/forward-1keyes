@@ -17,6 +17,25 @@ func knownGap(label string) bool {
 	return strings.Count(label, "json") >= 2 || strings.Contains(label, "query > json")
 }
 
+// leftOver returns a stretch of form, ten bytes (or all of it, if shorter),
+// that is still in out; empty when none is. Removing only part of a secret
+// does not count as removing it.
+func leftOver(out, form string) string {
+	const window = 10
+	if len(form) <= window {
+		if strings.Contains(out, form) {
+			return form
+		}
+		return ""
+	}
+	for i := 0; i+window <= len(form); i++ {
+		if strings.Contains(out, form[i:i+window]) {
+			return form[i : i+window]
+		}
+	}
+	return ""
+}
+
 // Oracle independent of Redact's code: a configured secret written into a body
 // in any one of the encodings a log can hold, alone or stacked once, must not
 // be left in that form in the output.
@@ -79,11 +98,12 @@ func TestRedactLeavesNoEncodingOfASecret(t *testing.T) {
 			form, label = layers[n](form), label+" > "+n
 		}
 		body := junk[rng.Intn(len(junk))] + "x" + form + junk[rng.Intn(len(junk))]
-		if out := domain.Redact(body, []string{secret}); strings.Contains(out, form) {
+		out := domain.Redact(body, []string{secret})
+		if left := leftOver(out, form); left != "" {
 			if knownGap(label) {
 				continue
 			}
-			t.Errorf("%s: the secret form %q is still in %q", label, form, out)
+			t.Errorf("%s: part of the secret form %q is still in %q (%q)", label, form, out, left)
 		}
 	}
 }
