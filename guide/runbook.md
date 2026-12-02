@@ -236,7 +236,7 @@ if it [may only look stale](#an-agent-that-is-not-online), keep it.
 | A check FAILs while ThousandEyes shows the path working | Check the source prefix in the name first, then whether the model is current (collect again). |
 
 Add `--debug` to log each request's method, path, status and duration. `--debug-bodies` adds
-bodies with secrets removed.
+bodies with secrets removed, cut at 4096 bytes; a body over 1 MiB is not logged, only its size.
 
 ### An agent that is not online
 

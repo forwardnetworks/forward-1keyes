@@ -43,6 +43,9 @@ type TransportOptions struct {
 
 const maxLoggedBody = 4096
 
+// Bodies over this size are not logged, so that redaction stays cheap.
+const maxRedactedBody = 1 << 20
+
 var (
 	nqePath    = regexp.MustCompile(`^/api/nqe$`)
 	createPath = regexp.MustCompile(`^/api/snapshots/[^/]+/checks$`)
@@ -191,6 +194,13 @@ func (e bodyReadError) Read([]byte) (int, error) { return 0, e.err }
 
 func (t *transport) logBody(label string, body []byte, secrets []string) {
 	if len(body) == 0 {
+		return
+	}
+	// A body this large is not worth logging, and redacting it costs up to 18x
+	// its size. Cutting it first is not safe: redaction shortens the text, so a
+	// cut input can leave part of a secret inside the part that is shown.
+	if len(body) > maxRedactedBody {
+		fmt.Fprintf(t.opts.Log, "  %s: not logged (%d bytes)\n", label, len(body))
 		return
 	}
 	// Redact the whole body before cutting it: a cut first would leave part of
