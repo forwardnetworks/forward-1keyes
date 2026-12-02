@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -121,32 +122,32 @@ func Redact(s string, secrets []string) string {
 		}
 	}
 	spans = appendSecretMatches(spans, s, secrets, nil)
-	var table []decodedEscape // shared by the single-layer passes below
-	jsonDecode := func(escape string) string {
-		var decoded string
-		if err := json.Unmarshal([]byte(`"`+escape+`"`), &decoded); err != nil {
-			return escape
-		}
-		return decoded
-	}
+	var table, table2 []decodedEscape // shared by the single-layer passes below
+	jsonDecode := decodeJSONEscape
 	queryDecode := func(escape string) string { decoded, _ := url.QueryUnescape(escape); return decoded }
 	hasJSON, hasURL := strings.Contains(s, "\\"), strings.ContainsAny(s, "%+")
 	if len(secrets) > 0 && hasJSON {
-		var second *regexp.Regexp
-		if strings.Contains(s, "%") || strings.Contains(s, `\u0025`) { // a percent sign may itself be JSON-escaped
-			second = percentEscape // a secret escaped for JSON and then for a URL
-		}
-		spans = encodedMatches(spans, s, secrets, jsonEscape, second, [2]func(string) string{jsonDecode, queryDecode}, &table)
+		spans = encodedMatches(spans, s, secrets, jsonEscape, nil, [2]func(string) string{jsonDecode}, &table, nil)
 	}
 	if len(secrets) > 0 && hasURL {
-		spans = encodedMatches(spans, s, secrets, queryEscape, nil, [2]func(string) string{queryDecode}, &table)
+		spans = encodedMatches(spans, s, secrets, queryEscape, nil, [2]func(string) string{queryDecode}, &table, nil)
 		if strings.Contains(s, "+") && strings.Contains(s, "%") {
-			spans = encodedMatches(spans, s, secrets, percentEscape, nil, [2]func(string) string{queryDecode}, &table)
+			spans = encodedMatches(spans, s, secrets, percentEscape, nil, [2]func(string) string{queryDecode}, &table, nil)
 		}
+	}
+	// JSON escapes, then percent escapes: a secret escaped for a URL and then for
+	// JSON, as when the percent sign itself is written \u0025.
+	if len(secrets) > 0 && hasJSON && (strings.Contains(s, "%") || strings.Contains(s, `\u0025`)) {
+		spans = encodedMatches(spans, s, secrets, jsonEscape, percentEscape, [2]func(string) string{jsonDecode, queryDecode}, &table, &table2)
 	}
 	// A backslash that came from %5C: percent escapes, then JSON escapes.
 	if len(secrets) > 0 && (strings.Contains(s, "%5C") || strings.Contains(s, "%5c")) {
-		spans = encodedMatches(spans, s, secrets, percentEscape, jsonEscape, [2]func(string) string{queryDecode, jsonDecode}, nil)
+		// URL-decoding first, then JSON: a plus is a space in one reading and a
+		// plus in the other, as in the single-layer passes above.
+		spans = encodedMatches(spans, s, secrets, queryEscape, jsonEscape, [2]func(string) string{queryDecode, jsonDecode}, &table, &table2)
+		if strings.Contains(s, "+") {
+			spans = encodedMatches(spans, s, secrets, percentEscape, jsonEscape, [2]func(string) string{queryDecode, jsonDecode}, &table, &table2)
+		}
 	}
 	slices.SortFunc(spans, func(a, b secretSpan) int { return a.start - b.start })
 	var out strings.Builder
@@ -232,7 +233,7 @@ func decodeLayer(s string, escapes *regexp.Regexp, decode func(string) string, t
 // back to the source bytes that produced it. A second layer, when given, is
 // decoded from the result of the first: a secret escaped for one encoding and
 // then for the other.
-func encodedMatches(spans []secretSpan, s string, secrets []string, first, second *regexp.Regexp, decode [2]func(string) string, table *[]decodedEscape) []secretSpan {
+func encodedMatches(spans []secretSpan, s string, secrets []string, first, second *regexp.Regexp, decode [2]func(string) string, table, table2 *[]decodedEscape) []secretSpan {
 	if second == nil {
 		text, toSource, ok := decodeLayer(s, first, decode[0], table)
 		if !ok {
@@ -240,14 +241,13 @@ func encodedMatches(spans []secretSpan, s string, secrets []string, first, secon
 		}
 		return appendSecretMatches(spans, text, secrets, toSource)
 	}
-	text, toSource, ok := decodeLayer(s, first, decode[0], nil)
+	// The first layer alone is not reported here: the single-layer passes in
+	// Redact already report it.
+	text, toSource, ok := decodeLayer(s, first, decode[0], table)
 	if !ok {
 		return spans
 	}
-	// The first layer alone is reported too: an escape in the second layer can
-	// eat part of a secret that the first layer finds whole.
-	spans = appendSecretMatches(spans, text, secrets, toSource)
-	text2, toFirst, ok := decodeLayer(text, second, decode[1], nil)
+	text2, toFirst, ok := decodeLayer(text, second, decode[1], table2)
 	if !ok {
 		return spans
 	}
@@ -360,4 +360,36 @@ func RequestPathAllowed(path string) bool {
 		}
 	}
 	return true
+}
+
+// decodeJSONEscape decodes one JSON string escape as encoding/json does, without
+// the cost of a call to it for the common ones; a surrogate pair, and anything
+// that does not parse, goes to encoding/json.
+func decodeJSONEscape(escape string) string {
+	if len(escape) == 2 {
+		switch escape[1] {
+		case '"', '\\', '/':
+			return escape[1:]
+		case 'b':
+			return "\b"
+		case 'f':
+			return "\f"
+		case 'n':
+			return "\n"
+		case 'r':
+			return "\r"
+		case 't':
+			return "\t"
+		}
+	}
+	if len(escape) == 6 && escape[1] == 'u' {
+		if n, err := strconv.ParseUint(escape[2:], 16, 16); err == nil && (n < 0xD800 || n > 0xDFFF) {
+			return string(rune(n))
+		}
+	}
+	var decoded string
+	if err := json.Unmarshal([]byte(`"`+escape+`"`), &decoded); err != nil {
+		return escape
+	}
+	return decoded
 }

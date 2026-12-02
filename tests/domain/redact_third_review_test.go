@@ -35,3 +35,36 @@ func TestRedactThirdReviewLeaks(t *testing.T) {
 		}
 	}
 }
+
+// A secret with a space and a quote, JSON-escaped and then form-encoded (a space
+// is a plus), as url.Values.Encode writes it: found, in both letter cases of %5C.
+func TestRedactFormEncodedAfterJSON(t *testing.T) {
+	const secret = `my pass"word`
+	for _, c := range []struct{ name, in, want string }{
+		{"form encoded json", `x=my+pass%5C%22word&y=1`, `x=[redacted]&y=1`},
+		{"form encoded json, lowercase hex", `x=my+pass%5c%22word&y=1`, `x=[redacted]&y=1`},
+		{"form encoded json with a quote on each side", `%22my+pass%5C%22word%22`, `%22[redacted]%22`},
+	} {
+		if got := domain.Redact(c.in, []string{secret}); got != c.want {
+			t.Errorf("%s: Redact(%q) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+}
+
+// Lowercase hex in the backslash's percent escape starts the stacked pass too.
+func TestRedactLowercaseBackslashEscape(t *testing.T) {
+	const secret = `tok3n-value-xyz`
+	if got := domain.Redact(`x=tok3n%5cu002dvalue-xyz&y=1`, []string{secret}); got != `x=[redacted]&y=1` {
+		t.Errorf("got %q", got)
+	}
+}
+
+// A literal plus in a secret still matches when the text keeps it as a plus.
+func TestRedactPlusKeptAfterJSON(t *testing.T) {
+	const secret = `a+b"cdefgh`
+	for _, in := range []string{`x=a+b%5C%22cdefgh`, `x=a%2Bb%5C%22cdefgh`} {
+		if got := domain.Redact(in, []string{secret}); got != `x=[redacted]` {
+			t.Errorf("Redact(%q) = %q, want x=[redacted]", in, got)
+		}
+	}
+}

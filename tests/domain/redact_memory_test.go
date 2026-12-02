@@ -21,8 +21,10 @@ func TestRedactMemoryStaysNearTheBodySize(t *testing.T) {
 	}
 	body := b.String() + `{"password":"` + secret + `"}`
 	for name, text := range map[string]string{
-		"with escapes":    body,
-		"without escapes": strings.ReplaceAll(strings.ReplaceAll(body, `\"`, "'"), "%20", " "),
+		"with escapes": body,
+		// one stray %5C or \u0025 starts the two-layer passes over the whole body
+		"with a stacked-encoding hint": body + " %5C \\u0025",
+		"without escapes":              strings.ReplaceAll(strings.ReplaceAll(body, `\"`, "'"), "%20", " "),
 	} {
 		var before, after runtime.MemStats
 		runtime.GC()
@@ -33,6 +35,7 @@ func TestRedactMemoryStaysNearTheBodySize(t *testing.T) {
 			t.Fatalf("%s: the secret is still in the output", name)
 		}
 		used := after.TotalAlloc - before.TotalAlloc
+		t.Logf("%s: %.1fx", name, float64(used)/float64(len(text)))
 		if used > 24*uint64(len(text)) {
 			t.Errorf("%s: redacting %d bytes allocated %d bytes (%.1fx); want at most 24x", name, len(text), used, float64(used)/float64(len(text)))
 		}
