@@ -141,7 +141,8 @@ func Redact(s string, secrets []string) string {
 		spans = encodedMatches(spans, s, secrets, jsonEscape, percentEscape, [2]func(string) string{jsonDecode, queryDecode}, &table, &table2)
 	}
 	// A backslash that came from %5C: percent escapes, then JSON escapes.
-	if len(secrets) > 0 && (strings.Contains(s, "%5C") || strings.Contains(s, "%5c")) {
+	// A browser leaves a raw backslash and encodes the quote after it (my\%22x).
+	if len(secrets) > 0 && ((hasJSON && strings.Contains(s, "%")) || strings.Contains(s, "%5C") || strings.Contains(s, "%5c")) {
 		// URL-decoding first, then JSON: a plus is a space in one reading and a
 		// plus in the other, as in the single-layer passes above.
 		spans = encodedMatches(spans, s, secrets, queryEscape, jsonEscape, [2]func(string) string{queryDecode, jsonDecode}, &table, &table2)
@@ -182,26 +183,29 @@ func decodeLayer(s string, escapes *regexp.Regexp, decode func(string) string, t
 	if table != nil {
 		found = (*table)[:0]
 	}
-	pos := 0
+	pos, any := 0, false
 	for rest := 0; rest < len(s); {
 		m := escapes.FindStringIndex(s[rest:])
 		if m == nil {
 			break
 		}
-		if len(found) == 0 {
+		if !any {
 			decoded.Grow(len(s))
+			any = true
 		}
 		start, end := rest+m[0], rest+m[1]
 		decoded.WriteString(s[pos:start])
 		value := decode(s[start:end])
-		found = append(found, decodedEscape{decoded.Len(), len(value), start, end})
+		if len(value) != end-start { // an escape of the same length (a plus for a space) shifts nothing
+			found = append(found, decodedEscape{decoded.Len(), len(value), start, end})
+		}
 		decoded.WriteString(value)
 		pos, rest = end, end
 	}
 	if table != nil {
 		*table = found
 	}
-	if len(found) == 0 {
+	if !any {
 		return "", nil, false
 	}
 	decoded.WriteString(s[pos:])

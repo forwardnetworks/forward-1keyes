@@ -68,3 +68,16 @@ func TestRedactPlusKeptAfterJSON(t *testing.T) {
 		}
 	}
 }
+
+// Fourth review: the two orders with a plus, and a backslash a browser leaves raw.
+func TestRedactStackedOrders(t *testing.T) {
+	for _, c := range []struct{ name, secret, in, want string }{
+		{"form-encoded, then the percent sign JSON-escaped", `my pass/word`, `x=my+pass%2Fword&y=1`, `x=[redacted]&y=1`},
+		{"a literal plus kept, percent JSON-escaped", `a+b/cdefgh`, `x=a+b%2Fcdefgh`, `x=[redacted]`},
+		{"a raw backslash before a percent-encoded quote", `my"secret1`, `x=my\%22secret1&y=1`, `x=[redacted]&y=1`},
+	} {
+		if got := domain.Redact(c.in, []string{c.secret}); got != c.want {
+			t.Errorf("%s: Redact(%q) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+}
