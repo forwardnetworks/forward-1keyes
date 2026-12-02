@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf16"
 )
 
 // ErrBadForwardURL is returned for a Forward URL the tool refuses to use.
@@ -25,9 +27,6 @@ var (
 	authHeaderLine = regexp.MustCompile(`(?im)^([ \t]*authorization[ \t]*:[ \t]*).*$`)
 	authJSONField  = authorizationFieldPattern()
 	jsonString     = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
-	jsonEscape     = regexp.MustCompile(`\\u[dD][89aAbB][[:xdigit:]]{2}\\u[dD][c-fC-F][[:xdigit:]]{2}|\\u[[:xdigit:]]{4}|\\["\\/bfnrt]`)
-	percentEscape  = regexp.MustCompile(`%[[:xdigit:]]{2}`)
-	queryEscape    = regexp.MustCompile(`%[[:xdigit:]]{2}|\+`)
 	echoedHeader   = regexp.MustCompile(`(?i)(?:\b|\\[nr])authorization[ \t]*:[ \t]*`)
 )
 
@@ -122,32 +121,29 @@ func Redact(s string, secrets []string) string {
 		}
 	}
 	spans = appendSecretMatches(spans, s, secrets, nil)
-	var table, table2 []decodedEscape // shared by the single-layer passes below
-	jsonDecode := decodeJSONEscape
-	queryDecode := func(escape string) string { decoded, _ := url.QueryUnescape(escape); return decoded }
 	hasJSON, hasURL := strings.Contains(s, "\\"), strings.ContainsAny(s, "%+")
 	if len(secrets) > 0 && hasJSON {
-		spans = encodedMatches(spans, s, secrets, jsonEscape, nil, [2]func(string) string{jsonDecode}, &table, nil)
+		spans = encodedMatches(spans, s, secrets, jsonLayer, nil)
 	}
 	if len(secrets) > 0 && hasURL {
-		spans = encodedMatches(spans, s, secrets, queryEscape, nil, [2]func(string) string{queryDecode}, &table, nil)
+		spans = encodedMatches(spans, s, secrets, queryLayer, nil)
 		if strings.Contains(s, "+") && strings.Contains(s, "%") {
-			spans = encodedMatches(spans, s, secrets, percentEscape, nil, [2]func(string) string{queryDecode}, &table, nil)
+			spans = encodedMatches(spans, s, secrets, percentLayer, nil)
 		}
 	}
 	// JSON escapes, then percent escapes: a secret escaped for a URL and then for
 	// JSON, as when the percent sign itself is written \u0025.
 	if len(secrets) > 0 && hasJSON && (strings.Contains(s, "%") || strings.Contains(s, `\u0025`)) {
-		spans = encodedMatches(spans, s, secrets, jsonEscape, percentEscape, [2]func(string) string{jsonDecode, queryDecode}, &table, &table2)
+		spans = encodedMatches(spans, s, secrets, jsonLayer, &percentLayer)
 	}
 	// A backslash that came from %5C: percent escapes, then JSON escapes.
 	// A browser leaves a raw backslash and encodes the quote after it (my\%22x).
 	if len(secrets) > 0 && ((hasJSON && strings.Contains(s, "%")) || strings.Contains(s, "%5C") || strings.Contains(s, "%5c")) {
 		// URL-decoding first, then JSON: a plus is a space in one reading and a
 		// plus in the other, as in the single-layer passes above.
-		spans = encodedMatches(spans, s, secrets, queryEscape, jsonEscape, [2]func(string) string{queryDecode, jsonDecode}, &table, &table2)
+		spans = encodedMatches(spans, s, secrets, queryLayer, &jsonLayer)
 		if strings.Contains(s, "+") {
-			spans = encodedMatches(spans, s, secrets, percentEscape, jsonEscape, [2]func(string) string{queryDecode, jsonDecode}, &table, &table2)
+			spans = encodedMatches(spans, s, secrets, percentLayer, &jsonLayer)
 		}
 	}
 	slices.SortFunc(spans, func(a, b secretSpan) int { return a.start - b.start })
@@ -168,102 +164,188 @@ func Redact(s string, secrets []string) string {
 	return out.String()
 }
 
-// decodedEscape records one escape: where its decoded form sits in the decoded
-// text and which source bytes it came from. Text between escapes maps byte for
-// byte, so the cost follows the number of escapes, not the size of the body.
-type decodedEscape struct{ decoded, length, source, sourceEnd int }
+// A layer is one encoding of text: next finds the next escape at or after a
+// position, and decode says what an escape stands for. Scanning by hand, not by
+// regular expression, keeps a body that is mostly escapes cheap.
+type layer struct {
+	next   func(s string, from int) (start, end int) // -1, -1 when there is none
+	decode func(escape string) string
+}
 
-// decodeLayer decodes every escape in s and returns the decoded text with a
-// function that maps a span of it back to the source bytes that made it. It
-// returns false when s holds no escape. table is a buffer to reuse, or nil; the
-// returned function reads it, so it must not be reused while that is in use.
-func decodeLayer(s string, escapes *regexp.Regexp, decode func(string) string, table *[]decodedEscape) (string, func(secretSpan) secretSpan, bool) {
-	var decoded strings.Builder
-	var found []decodedEscape
-	if table != nil {
-		found = (*table)[:0]
+func isHex(c byte) bool { return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' }
+
+func hexRun(s string, n int) bool {
+	if len(s) < n {
+		return false
 	}
-	pos, any := 0, false
-	for rest := 0; rest < len(s); {
-		m := escapes.FindStringIndex(s[rest:])
-		if m == nil {
-			break
+	for i := 0; i < n; i++ {
+		if !isHex(s[i]) {
+			return false
 		}
+	}
+	return true
+}
+
+func nextJSONEscape(s string, from int) (int, int) {
+	for i := from; i < len(s); i++ {
+		j := strings.IndexByte(s[i:], '\\')
+		if j < 0 || i+j+1 >= len(s) {
+			return -1, -1
+		}
+		i += j
+		switch s[i+1] {
+		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+			return i, i + 2
+		case 'u':
+			if !hexRun(s[i+2:], 4) {
+				continue
+			}
+			// a high surrogate followed by a low one is one escape
+			if (s[i+2] == 'd' || s[i+2] == 'D') && strings.IndexByte("89aAbB", s[i+3]) >= 0 &&
+				len(s) >= i+12 && s[i+6] == '\\' && s[i+7] == 'u' && (s[i+8] == 'd' || s[i+8] == 'D') &&
+				strings.IndexByte("cdefCDEF", s[i+9]) >= 0 && hexRun(s[i+10:], 2) {
+				return i, i + 12
+			}
+			return i, i + 6
+		}
+	}
+	return -1, -1
+}
+
+func nextPercentEscape(s string, from int) (int, int) {
+	for i := from; i < len(s); i++ {
+		j := strings.IndexByte(s[i:], '%')
+		if j < 0 {
+			return -1, -1
+		}
+		i += j
+		if hexRun(s[i+1:], 2) {
+			return i, i + 3
+		}
+	}
+	return -1, -1
+}
+
+func nextQueryEscape(s string, from int) (int, int) {
+	for i := from; i < len(s); i++ {
+		j := strings.IndexAny(s[i:], "%+")
+		if j < 0 {
+			return -1, -1
+		}
+		i += j
+		if s[i] == '+' {
+			return i, i + 1
+		}
+		if hexRun(s[i+1:], 2) {
+			return i, i + 3
+		}
+	}
+	return -1, -1
+}
+
+var (
+	jsonLayer    = layer{nextJSONEscape, decodeJSONEscape}
+	percentLayer = layer{nextPercentEscape, queryDecode}
+	queryLayer   = layer{nextQueryEscape, queryDecode}
+)
+
+func queryDecode(escape string) string { decoded, _ := url.QueryUnescape(escape); return decoded }
+
+// decodeLayer decodes every escape in s; false when there is none.
+func decodeLayer(s string, l layer) (string, bool) {
+	var decoded strings.Builder
+	pos, any := 0, false
+	for start, end := l.next(s, 0); start >= 0; start, end = l.next(s, end) {
 		if !any {
 			decoded.Grow(len(s))
 			any = true
 		}
-		start, end := rest+m[0], rest+m[1]
 		decoded.WriteString(s[pos:start])
-		value := decode(s[start:end])
-		if len(value) != end-start { // an escape of the same length (a plus for a space) shifts nothing
-			found = append(found, decodedEscape{decoded.Len(), len(value), start, end})
-		}
-		decoded.WriteString(value)
-		pos, rest = end, end
-	}
-	if table != nil {
-		*table = found
+		decoded.WriteString(l.decode(s[start:end]))
+		pos = end
 	}
 	if !any {
-		return "", nil, false
+		return "", false
 	}
 	decoded.WriteString(s[pos:])
-	// at returns the source span of one decoded byte: the last escape that
-	// starts at or before it either holds it or is the last one passed.
-	at := func(i int) secretSpan {
-		n, _ := slices.BinarySearchFunc(found, i, func(e decodedEscape, i int) int {
-			if e.decoded > i {
-				return 1
-			}
-			return -1
-		})
-		if n == 0 {
-			return secretSpan{i, i + 1}
-		}
-		e := found[n-1]
-		if i < e.decoded+e.length {
-			return secretSpan{e.source, e.sourceEnd}
-		}
-		src := i + e.sourceEnd - (e.decoded + e.length)
-		return secretSpan{src, src + 1}
+	return decoded.String(), true
+}
+
+// mapBack maps spans of the decoded form of s back to the bytes of s that made
+// them: a span that touches part of an escape takes the whole escape. It walks
+// s once beside the sorted ends of the spans, so no table of escapes is kept
+// and the cost follows the number of spans, not the number of escapes.
+func mapBack(s string, l layer, spans []secretSpan) []secretSpan {
+	type point struct {
+		pos, span int
+		end       bool
 	}
-	return decoded.String(), func(span secretSpan) secretSpan {
-		return secretSpan{at(span.start).start, at(span.end - 1).end}
-	}, true
+	points := make([]point, 0, 2*len(spans))
+	for i, sp := range spans {
+		points = append(points, point{sp.start, i, false}, point{sp.end - 1, i, true})
+	}
+	slices.SortFunc(points, func(a, b point) int { return a.pos - b.pos })
+	out := make([]secretSpan, len(spans))
+	resolve := func(p point, src secretSpan) {
+		if p.end {
+			out[p.span].end = src.end
+		} else {
+			out[p.span].start = src.start
+		}
+	}
+	next := 0
+	srcPos, decPos := 0, 0
+	plain := func(to int) { // plain text s[srcPos:to] sits byte for byte at decPos
+		for next < len(points) && points[next].pos < decPos+(to-srcPos) {
+			src := srcPos + points[next].pos - decPos
+			resolve(points[next], secretSpan{src, src + 1})
+			next++
+		}
+		decPos += to - srcPos
+		srcPos = to
+	}
+	for start, end := l.next(s, 0); start >= 0 && next < len(points); start, end = l.next(s, end) {
+		plain(start)
+		n := len(l.decode(s[start:end]))
+		for next < len(points) && points[next].pos < decPos+n {
+			resolve(points[next], secretSpan{start, end})
+			next++
+		}
+		decPos += n
+		srcPos = end
+	}
+	plain(len(s))
+	return out
 }
 
 // encodedMatches finds the secrets in the decoded form of s and maps each match
 // back to the source bytes that produced it. A second layer, when given, is
 // decoded from the result of the first: a secret escaped for one encoding and
 // then for the other.
-func encodedMatches(spans []secretSpan, s string, secrets []string, first, second *regexp.Regexp, decode [2]func(string) string, table, table2 *[]decodedEscape) []secretSpan {
+func encodedMatches(spans []secretSpan, s string, secrets []string, first layer, second *layer) []secretSpan {
+	text, ok := decodeLayer(s, first)
+	if !ok {
+		return spans
+	}
 	if second == nil {
-		text, toSource, ok := decodeLayer(s, first, decode[0], table)
-		if !ok {
-			return spans
-		}
-		return appendSecretMatches(spans, text, secrets, toSource)
+		return appendSecretMatches(spans, text, secrets, func(found []secretSpan) []secretSpan { return mapBack(s, first, found) })
 	}
-	// The first layer alone is not reported here: the single-layer passes in
-	// Redact already report it.
-	text, toSource, ok := decodeLayer(s, first, decode[0], table)
+	text2, ok := decodeLayer(text, *second)
 	if !ok {
 		return spans
 	}
-	text2, toFirst, ok := decodeLayer(text, second, decode[1], table2)
-	if !ok {
-		return spans
-	}
-	return appendSecretMatches(spans, text2, secrets, func(span secretSpan) secretSpan { return toSource(toFirst(span)) })
+	return appendSecretMatches(spans, text2, secrets, func(found []secretSpan) []secretSpan {
+		return mapBack(s, first, mapBack(text, *second, found))
+	})
 }
 
-func appendSecretMatches(spans []secretSpan, text string, secrets []string, toSource func(secretSpan) secretSpan) []secretSpan {
+func appendSecretMatches(spans []secretSpan, text string, secrets []string, toSource func([]secretSpan) []secretSpan) []secretSpan {
+	var found []secretSpan
 	for _, secret := range secrets {
 		if secret == "" {
 			continue
 		}
-		mine := len(spans) // spans before this index belong to other secrets
+		mine := len(found) // spans before this index belong to other secrets
 		for pos := 0; pos < len(text); {
 			idx := strings.Index(text[pos:], secret)
 			if idx < 0 {
@@ -271,19 +353,19 @@ func appendSecretMatches(spans []secretSpan, text string, secrets []string, toSo
 			}
 			start := pos + idx
 			span := secretSpan{start, start + len(secret)}
-			if toSource != nil {
-				span = toSource(span)
-			}
 			// A match that overlaps the one before extends it: one span per run, not per byte.
-			if n := len(spans); n > mine && span.start < spans[n-1].end {
-				spans[n-1].end = max(spans[n-1].end, span.end)
+			if n := len(found); n > mine && span.start < found[n-1].end {
+				found[n-1].end = max(found[n-1].end, span.end)
 			} else {
-				spans = append(spans, span)
+				found = append(found, span)
 			}
 			pos = start + 1
 		}
 	}
-	return spans
+	if toSource != nil && len(found) > 0 {
+		found = toSource(found)
+	}
+	return append(spans, found...)
 }
 
 // errBadNotifyURL is returned for a NOTIFY_URL that cannot be used. It never
@@ -387,8 +469,18 @@ func decodeJSONEscape(escape string) string {
 		}
 	}
 	if len(escape) == 6 && escape[1] == 'u' {
-		if n, err := strconv.ParseUint(escape[2:], 16, 16); err == nil && (n < 0xD800 || n > 0xDFFF) {
-			return string(rune(n))
+		if n, err := strconv.ParseUint(escape[2:], 16, 16); err == nil {
+			// a lone surrogate is the replacement character, as encoding/json has it
+			return string(rune(n)) // string(rune) already maps a surrogate to U+FFFD
+		}
+	}
+	if len(escape) == 12 && escape[1] == 'u' && escape[7] == 'u' {
+		hi, err1 := strconv.ParseUint(escape[2:6], 16, 16)
+		lo, err2 := strconv.ParseUint(escape[8:], 16, 16)
+		if err1 == nil && err2 == nil {
+			if r := utf16.DecodeRune(rune(hi), rune(lo)); r != unicode.ReplacementChar {
+				return string(r)
+			}
 		}
 	}
 	var decoded string

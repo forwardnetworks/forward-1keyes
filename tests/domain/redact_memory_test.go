@@ -10,8 +10,9 @@ import (
 
 // Redacting a body must cost memory in proportion to the body, with a small
 // constant, not a few words for every byte: a 64 MiB body logged with bodies on
-// must not take a gigabyte. Three decoded copies of the body and the escape
-// tables are the cost; measured 12x (Go 1.27) and 17x (Go 1.24); the bound is 24x, where the per-byte tables cost 183x.
+// must not take a gigabyte. Measured about 8.5x on Go 1.24; the bound is 24x,
+// where per-byte tables cost 183x. Bodies that are mostly escapes are in
+// redact_dense_test.go.
 func TestRedactMemoryStaysNearTheBodySize(t *testing.T) {
 	const size = 8 << 20
 	secret := "s3cr3t-value-abcdef"
