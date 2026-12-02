@@ -4,9 +4,11 @@ package dns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/forwardnetworks/forward-1keyes/src/ports"
@@ -48,5 +50,22 @@ func New(cfg Config) (*Resolver, error) {
 
 // Lookup returns every address of name, IPv4 and IPv6.
 func (r *Resolver) Lookup(ctx context.Context, name string) ([]netip.Addr, error) {
-	return r.res.LookupNetIP(ctx, "ip", name)
+	addrs, err := r.res.LookupNetIP(ctx, "ip", name)
+	var de *net.DNSError
+	if errors.As(err, &de) {
+		// The error is written into plans, whose digest must not depend on the
+		// machine: not the resolver of the host it ran on (Server), nor the
+		// addresses and source port of a failed socket call (inside Err).
+		stripped := *de
+		stripped.Server = ""
+		var op *net.OpError
+		if errors.As(de.UnwrapErr, &op) || strings.Contains(de.Err, "->") || strings.Contains(de.Err, "dial ") {
+			stripped.Err = "resolver unreachable"
+			if de.IsTimeout {
+				stripped.Err = "i/o timeout"
+			}
+		}
+		return addrs, &stripped
+	}
+	return addrs, err
 }
