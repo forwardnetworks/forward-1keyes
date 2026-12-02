@@ -21,6 +21,10 @@ func TestRedactMemoryDense(t *testing.T) {
 		"quoted":              fill(`\"`),
 		"percent escapes":     fill("%20"),
 		"unicode escapes":     fill(`\u4e2d`),
+		"encoded percents":    fill("%25"),
+		"encoded plus signs":  fill("%2B"),
+		"percents and plus":   fill("%25+%2B"),
+		"every pass":          fill(`%25+%2B%5C\u0025\"`),
 		"surrogate pairs":     fill(`\ud83d\ude00`),
 		"lone surrogates":     fill(`\udc00`),
 		"percent backslashes": fill("%5C"),
@@ -35,9 +39,10 @@ func TestRedactMemoryDense(t *testing.T) {
 			t.Fatalf("%s: the secret is still in the output", name)
 		}
 		used := after.TotalAlloc - before.TotalAlloc
+		bound := uint64(24)
 		t.Logf("%s: %.1fx", name, float64(used)/float64(len(text)))
-		if used > 24*uint64(len(text)) {
-			t.Errorf("%s: redacting %d bytes allocated %.1fx; want at most 24x", name, len(text), float64(used)/float64(len(text)))
+		if used > bound*uint64(len(text)) {
+			t.Errorf("%s: redacting %d bytes allocated %.1fx; want at most %dx", name, len(text), float64(used)/float64(len(text)), bound)
 		}
 	}
 }

@@ -146,6 +146,21 @@ func Redact(s string, secrets []string) string {
 			spans = encodedMatches(spans, s, secrets, percentLayer, &jsonLayer)
 		}
 	}
+	// Percent-encoded twice, as a URL inside a URL: the first layer leaves %25,
+	// the encoded percent sign. Only a body that holds one pays for this.
+	if len(secrets) > 0 {
+		encodedPercent := strings.Contains(s, "%25")
+		encodedPlus := strings.Contains(s, "%2B") || strings.Contains(s, "%2b")
+		if encodedPercent {
+			spans = encodedMatches(spans, s, secrets, percentLayer, &percentLayer)
+		}
+		// A plus is a space in a query layer and a plus in a percent layer. A
+		// space written twice is %2B (the first layer's plus, escaped) and has
+		// no %25 in it.
+		if encodedPercent && strings.Contains(s, "+") || encodedPlus {
+			spans = encodedMatches(spans, s, secrets, queryLayer, &queryLayer)
+		}
+	}
 	slices.SortFunc(spans, func(a, b secretSpan) int { return a.start - b.start })
 	var out strings.Builder
 	pos := 0
@@ -249,7 +264,24 @@ var (
 	queryLayer   = layer{nextQueryEscape, queryDecode}
 )
 
-func queryDecode(escape string) string { decoded, _ := url.QueryUnescape(escape); return decoded }
+// queryDecode decodes one escape that nextQueryEscape or nextPercentEscape found:
+// a plus is a space, %XX is that byte. A one-byte string costs no allocation.
+func queryDecode(escape string) string {
+	if escape == "+" {
+		return " "
+	}
+	return string([]byte{unhex(escape[1])<<4 | unhex(escape[2])})
+}
+
+func unhex(c byte) byte {
+	switch {
+	case c >= 'a':
+		return c - 'a' + 10
+	case c >= 'A':
+		return c - 'A' + 10
+	}
+	return c - '0'
+}
 
 // decodeLayer decodes every escape in s; false when there is none.
 func decodeLayer(s string, l layer) (string, bool) {

@@ -196,7 +196,7 @@ func (t *transport) logBody(label string, body []byte, secrets []string) {
 	if len(body) == 0 {
 		return
 	}
-	// A body this large is not worth logging, and redacting it costs up to 18x
+	// A body this large is not worth logging, and redacting it costs several times
 	// its size. Cutting it first is not safe: redaction shortens the text, so a
 	// cut input can leave part of a secret inside the part that is shown.
 	if len(body) > maxRedactedBody {
