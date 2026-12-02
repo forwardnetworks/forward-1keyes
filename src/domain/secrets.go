@@ -133,7 +133,7 @@ func Redact(s string, secrets []string) string {
 	hasJSON, hasURL := strings.Contains(s, "\\"), strings.ContainsAny(s, "%+")
 	if len(secrets) > 0 && hasJSON {
 		var second *regexp.Regexp
-		if strings.Contains(s, "%") {
+		if strings.Contains(s, "%") || strings.Contains(s, `\u0025`) { // a percent sign may itself be JSON-escaped
 			second = percentEscape // a secret escaped for JSON and then for a URL
 		}
 		spans = encodedMatches(spans, s, secrets, jsonEscape, second, [2]func(string) string{jsonDecode, queryDecode}, &table)

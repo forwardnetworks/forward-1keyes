@@ -23,14 +23,15 @@ func TestRedactThirdReviewLeaks(t *testing.T) {
 		}
 	}
 	// A secret that is escaped for JSON and again for a URL, in either order, is
-	// still found: no piece of it is left.
-	for _, c := range []struct{ name, in string }{
-		{"json escape inside a percent escape", `x=tok3n%5Cu002dvalue-xyz&y=1`},
-		{"percent escape inside a json string", `"tok3n\u002dvalue%2Dxyz"`},
-		{"both mixed", `tok3n%5Cu002dvalue%2Dxyz`},
+	// replaced exactly: nothing of it is left, and nothing around it is lost.
+	for _, c := range []struct{ name, in, want string }{
+		{"json escape inside a percent escape", `x=tok3n%5Cu002dvalue-xyz&y=1`, `x=[redacted]&y=1`},
+		{"percent escape inside a json string", `"tok3n\u002dvalue%2Dxyz"`, `"[redacted]"`},
+		{"both mixed", `a tok3n%5Cu002dvalue%2Dxyz b`, `a [redacted] b`},
+		{"the percent sign itself json-escaped", `x=tok3n\u00252Dvalue-xyz&y=1`, `x=[redacted]&y=1`},
 	} {
-		if got := domain.Redact(c.in, []string{secret}); strings.Contains(got, "value") || strings.Contains(got, "xyz") {
-			t.Errorf("%s: %q still holds part of the secret after redaction: %q", c.name, c.in, got)
+		if got := domain.Redact(c.in, []string{secret}); got != c.want {
+			t.Errorf("%s: Redact(%q) = %q, want %q", c.name, c.in, got, c.want)
 		}
 	}
 }
